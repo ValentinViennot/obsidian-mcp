@@ -427,14 +427,13 @@ class Reconciler:
         save is left exactly where it is, for the human path.
 
         A conflict stops waiting once the human has answered it in the vault
-        itself. HEAD could not contain `incoming` when the conflict was
-        recorded, and no sweep merges while one is pending, so a HEAD that
-        contains it now was put there by somebody's own merge, rebase or reset.
+        itself; `resolved_in_vault` says what proves that.
         """
         for transaction in state["transactions"]:
             if transaction["state"] == "merge_conflict":
-                if not self.git("rev-list", "-n", "1", transaction["incoming_commit"], "--not", "HEAD"):
-                    self.abandon(self.transaction(transaction["id"])[1], "conflict resolved in the vault")
+                _, journal = self.transaction(transaction["id"])
+                if self.resolved_in_vault(journal):
+                    self.abandon(journal, "conflict resolved in the vault")
                 continue
             if transaction["state"] not in ("preparing", "publishing", "finalizing"):
                 continue
@@ -457,6 +456,27 @@ class Reconciler:
             self.healed.append({"transaction": journal["id"], "action": "resumed",
                                 "operations": len(journal["operations"])})
         return self.status()
+
+    def resolved_in_vault(self, journal) -> bool:
+        """Did somebody finish this conflict with ordinary Git, notes included?
+
+        HEAD containing `incoming` is necessary, not sufficient. A mixed or soft
+        `git reset` moves HEAD there and leaves the old notes on disk, and the
+        next `git add -A` would then commit them over everything the other
+        device wrote. So no path may differ between `original` and HEAD while
+        the note on disk is still the `original` one. Putting a note back to
+        exactly those bytes before the next sweep also keeps the gate, which is
+        the safe way to be wrong.
+        """
+        branch = self.git("symbolic-ref", "--quiet", "HEAD", optional=True).decode().strip()
+        if not branch or branch != journal.get("branch_ref") or self.git("ls-files", "-u"):
+            return False
+        if self.git("rev-list", "-n", "1", journal["incoming"], "--not", "HEAD"):
+            return False
+        names = ("diff", "--name-only", "--no-renames", "-z", journal["original"])
+        moved = set(self.git(*names, "HEAD", "--").split(b"\0"))
+        on_disk = set(self.git(*names, "--").split(b"\0"))
+        return not (moved - on_disk - {b""})
 
     def prepare_candidate(self, path, journal):
         """Compute the candidate merge of a transaction that has none yet.
@@ -508,7 +528,8 @@ class Reconciler:
         remove rather than relocate.
 
         `conflict resolved in the vault` — HEAD already contains the incoming
-        commit, so there is nothing left to merge or to decide. Somebody
+        commit and the notes on disk followed it (`resolved_in_vault`), so
+        there is nothing left to merge or to decide. Somebody
         resolved it with ordinary Git, and the journal alone did not know: a
         desktop vault stayed blocked that way until the state was cleared by hand.
 

@@ -812,6 +812,69 @@ def test_a_conflict_resolved_in_the_vault_itself_stops_gating(clones, how):
     assert git(live, "rev-parse", f"refs/obsidian-recovery/{stale}/local") == local
 
 
+def conflicted(clones):
+    """A recorded conflict whose incoming side also touched unrelated notes."""
+    _, live, peer = clones
+    (live / "Other.md").write_text("old\n")
+    Reconciler(live, desktop=True).run()
+    git(peer, "pull", "-q")
+    (peer / "Other.md").write_text("new from the phone\n")
+    (peer / "Phone.md").write_text("added on the phone\n")
+    incoming(peer)
+    (live / "Note.md").write_text("local conflict\n")
+    with pytest.raises(ReconcileError, match="conflict retained"):
+        Reconciler(live, desktop=True).run()
+    return git(peer, "rev-parse", "HEAD")
+
+
+@pytest.mark.parametrize("mode", ["--mixed", "--soft"])
+def test_a_reset_that_leaves_old_notes_on_disk_is_not_a_resolution(clones, mode):
+    """HEAD alone says resolved; committing the disk would revert the phone."""
+    bare, live, _ = clones
+    remote = conflicted(clones)
+    git(live, "reset", "-q", mode, remote)
+    engine = Reconciler(live, desktop=True)
+    with pytest.raises(ReconcileError, match="recovery review required"):
+        engine.run()
+    assert [tx["state"] for tx in engine.status()["transactions"]].count("merge_conflict") == 1
+    assert git(bare, "rev-parse", "main") == remote
+    assert (live / "Note.md").read_text() == "local conflict\n"
+
+
+def test_a_hard_reset_onto_the_incoming_commit_is_a_resolution(clones):
+    bare, live, _ = clones
+    remote = conflicted(clones)
+    git(live, "reset", "-q", "--hard", remote)
+    engine = Reconciler(live, desktop=True)
+    engine.run()
+    assert not engine.status()["review_required"]
+    assert git(bare, "rev-parse", "main") == remote
+    assert (live / "Phone.md").read_text() == "added on the phone\n"
+
+
+def test_looking_at_the_incoming_commit_does_not_resolve_the_conflict(clones):
+    _, live, _ = clones
+    remote = conflicted(clones)
+    git(live, "checkout", "-q", "--detach", remote)
+    engine = Reconciler(live, desktop=True)
+    with pytest.raises(ReconcileError, match="recovery review required"):
+        engine.run()
+
+
+def test_unmerged_entries_left_by_an_autostash_keep_the_conflict_open(clones):
+    _, live, _ = clones
+    remote = conflicted(clones)
+    (live / "Note.md").write_text("uncommitted\n")
+    git(live, "stash", "-q")
+    git(live, "reset", "-q", "--hard", remote)
+    with pytest.raises(subprocess.CalledProcessError):
+        git(live, "stash", "pop")
+    assert git(live, "ls-files", "-u")
+    engine = Reconciler(live, desktop=True)
+    with pytest.raises(ReconcileError, match="recovery review required"):
+        engine.run()
+
+
 def test_an_unresolved_conflict_keeps_gating_after_later_local_commits(clones):
     _, live, peer = clones
     incoming(peer)

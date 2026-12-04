@@ -797,6 +797,7 @@ def test_a_conflict_resolved_in_the_vault_itself_stops_gating(clones, how):
     (live / "Note.md").write_text("both versions reviewed\n")
     git(live, "add", "Note.md")
     git(live, "-c", "core.editor=true", how, "--continue")
+    (live / "Note.md").write_text("both versions reviewed\nstill typing\n")
     (live / "Later.md").write_text("written after the resolution\n")
 
     engine = Reconciler(live, desktop=True)
@@ -805,8 +806,7 @@ def test_a_conflict_resolved_in_the_vault_itself_stops_gating(clones, how):
     assert result["healed"] == [{"transaction": stale, "action": "abandoned",
                                  "reason": "conflict resolved in the vault"}]
     assert not engine.status()["review_required"]
-    assert (live / "Note.md").read_text() == "both versions reviewed\n"
-    assert git(bare, "show", "main:Note.md") == "both versions reviewed"
+    assert git(bare, "show", "main:Note.md") == "both versions reviewed\nstill typing"
     assert git(bare, "show", "main:Later.md") == "written after the resolution"
     # The pre-resolution commit survives even when a rebase rewrote it.
     assert git(live, "rev-parse", f"refs/obsidian-recovery/{stale}/local") == local
@@ -839,6 +839,40 @@ def test_a_reset_that_leaves_old_notes_on_disk_is_not_a_resolution(clones, mode)
     assert [tx["state"] for tx in engine.status()["transactions"]].count("merge_conflict") == 1
     assert git(bare, "rev-parse", "main") == remote
     assert (live / "Note.md").read_text() == "local conflict\n"
+
+
+@pytest.mark.parametrize("mode", ["--mixed", "--soft"])
+@pytest.mark.parametrize("then", ["type", "commit"])
+def test_a_reset_then_more_local_work_never_reverts_the_other_device(clones, mode, then):
+    """The conflicted note is the only incoming change, so every path differs on disk."""
+    bare, live, peer = clones
+    incoming(peer)
+    remote = git(peer, "rev-parse", "HEAD")
+    (live / "Note.md").write_text("local conflict\n")
+    with pytest.raises(ReconcileError, match="conflict retained"):
+        Reconciler(live, desktop=True).run()
+    git(live, "reset", "-q", mode, remote)
+    (live / "Note.md").write_text("local conflict\ntyped later\n")
+    if then == "commit":
+        git(live, "commit", "-qam", "commit all")
+    with pytest.raises(ReconcileError, match="recovery review required"):
+        Reconciler(live, desktop=True).run()
+    assert git(bare, "rev-parse", "main") == remote
+
+
+def test_a_reset_never_undoes_the_other_devices_deletion(clones):
+    bare, live, peer = clones
+    (peer / "Note.md").unlink()
+    git(peer, "commit", "-qam", "deleted on the phone")
+    git(peer, "push", "-q")
+    remote = git(peer, "rev-parse", "HEAD")
+    (live / "Note.md").write_text("local conflict\n")
+    with pytest.raises(ReconcileError, match="conflict retained"):
+        Reconciler(live, desktop=True).run()
+    git(live, "reset", "-q", remote)
+    with pytest.raises(ReconcileError, match="recovery review required"):
+        Reconciler(live, desktop=True).run()
+    assert git(bare, "rev-parse", "main") == remote
 
 
 def test_a_hard_reset_onto_the_incoming_commit_is_a_resolution(clones):

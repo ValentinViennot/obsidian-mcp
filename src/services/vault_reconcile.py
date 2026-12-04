@@ -10,6 +10,7 @@ import fcntl
 import hashlib
 import json
 import os
+import re
 from pathlib import Path
 import signal
 import stat
@@ -462,21 +463,40 @@ class Reconciler:
 
         HEAD containing `incoming` is necessary, not sufficient. A mixed or soft
         `git reset` moves HEAD there and leaves the old notes on disk, and the
-        next `git add -A` would then commit them over everything the other
-        device wrote. So no path may differ between `original` and HEAD while
-        the note on disk is still the `original` one. Putting a note back to
-        exactly those bytes before the next sweep also keeps the gate, which is
-        the safe way to be wrong.
+        next `git add -A` would commit them over everything the other device
+        wrote. Comparing the notes cannot tell that apart from a resolution
+        somebody kept typing in, so HEAD's reflog says how `incoming` arrived:
+
+        - a merge, pull or rebase wrote the notes itself, so it counts;
+        - anything else, a reset included, counts only while HEAD is still where
+          it landed and the notes it changed are exactly HEAD's, so that the
+          sweep has nothing of them to commit.
         """
         branch = self.git("symbolic-ref", "--quiet", "HEAD", optional=True).decode().strip()
         if not branch or branch != journal.get("branch_ref") or self.git("ls-files", "-u"):
             return False
-        if self.git("rev-list", "-n", "1", journal["incoming"], "--not", "HEAD"):
+
+        def contains_incoming(commit):
+            return not self.git("rev-list", "-n", "1", journal["incoming"], "--not", commit)
+
+        if not contains_incoming("HEAD"):
             return False
-        names = ("diff", "--name-only", "--no-renames", "-z", journal["original"])
-        moved = set(self.git(*names, "HEAD", "--").split(b"\0"))
-        on_disk = set(self.git(*names, "--").split(b"\0"))
-        return not (moved - on_disk - {b""})
+        entries = [line.split(" ", 1) for line in
+                   self.git("log", "-g", "--format=%H %gs", "HEAD", "--").decode(errors="replace").splitlines()]
+        for position, (_, action) in enumerate(entries[:-1]):
+            if not contains_incoming(entries[position + 1][0]):
+                break
+        else:
+            return False  # The reflog does not reach back to the conflict.
+        if re.match(r"(merge|pull|rebase)\b|commit \(merge\)", action):
+            return True
+        if position:
+            return False
+        moved = self.git("diff", "--name-only", "--no-renames", "-z", journal["original"], "HEAD", "--")
+        dirty = self.git("diff", "--name-only", "--no-renames", "-z", "HEAD", "--")
+        untracked = self.git("ls-files", "--others", "--exclude-standard", "-z")
+        pending = set(dirty.split(b"\0")) | set(untracked.split(b"\0"))
+        return not (set(moved.split(b"\0")) & pending - {b""})
 
     def prepare_candidate(self, path, journal):
         """Compute the candidate merge of a transaction that has none yet.

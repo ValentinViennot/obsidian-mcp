@@ -353,7 +353,10 @@ python3 deploy/vault-reconcile.py --vault /path/to/vault recovery-list
 Status includes transaction/date, incoming commit, candidate worktree, original
 note path, retained location and latest SHA-256. `local_edit_recovered` means a
 saved editor version differs from the prior committed content. A merge conflict
-requires recovery even when the retained bytes are unchanged; an incomplete
+requires recovery even when the retained bytes are unchanged, unless you resolve
+it in the vault with an ordinary `git pull`: the next sweep sees the merge or
+rebase and resumes on its own. Its candidate worktree (`merge_worktree` in status)
+is kept, and can be removed with `git worktree remove`. An incomplete
 publication or preparation does not — the next sweep finishes or abandons it on
 its own (see below).
 Export the latest version outside the vault before choosing what to keep:

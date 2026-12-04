@@ -10,6 +10,7 @@ import fcntl
 import hashlib
 import json
 import os
+import re
 from pathlib import Path
 import signal
 import stat
@@ -425,8 +426,16 @@ class Reconciler:
         changed, and the refusals inside `publish_and_finalize` are unchanged.
         Anything ambiguous, unmerged, conflicted or holding a recovered editor
         save is left exactly where it is, for the human path.
+
+        A conflict stops waiting once the human has answered it in the vault
+        itself; `resolved_in_vault` says what proves that.
         """
         for transaction in state["transactions"]:
+            if transaction["state"] == "merge_conflict":
+                _, journal = self.transaction(transaction["id"])
+                if self.resolved_in_vault(journal):
+                    self.abandon(journal, "conflict resolved in the vault")
+                continue
             if transaction["state"] not in ("preparing", "publishing", "finalizing"):
                 continue
             if any(version["position"] == "ambiguous" or
@@ -448,6 +457,46 @@ class Reconciler:
             self.healed.append({"transaction": journal["id"], "action": "resumed",
                                 "operations": len(journal["operations"])})
         return self.status()
+
+    def resolved_in_vault(self, journal) -> bool:
+        """Did somebody finish this conflict with ordinary Git, notes included?
+
+        HEAD containing `incoming` is necessary, not sufficient. A mixed or soft
+        `git reset` moves HEAD there and leaves the old notes on disk, and the
+        next `git add -A` would commit them over everything the other device
+        wrote. Comparing the notes cannot tell that apart from a resolution
+        somebody kept typing in, so HEAD's reflog says how `incoming` arrived:
+
+        - a merge, pull or rebase wrote the notes itself, so it counts;
+        - anything else, a reset included, counts only while HEAD is still where
+          it landed and the notes it changed are exactly HEAD's, so that the
+          sweep has nothing of them to commit.
+        """
+        branch = self.git("symbolic-ref", "--quiet", "HEAD", optional=True).decode().strip()
+        if not branch or branch != journal.get("branch_ref") or self.git("ls-files", "-u"):
+            return False
+
+        def contains_incoming(commit):
+            return not self.git("rev-list", "-n", "1", journal["incoming"], "--not", commit)
+
+        if not contains_incoming("HEAD"):
+            return False
+        entries = [line.split(" ", 1) for line in
+                   self.git("log", "-g", "--format=%H %gs", "HEAD", "--").decode(errors="replace").splitlines()]
+        for position, (_, action) in enumerate(entries[:-1]):
+            if not contains_incoming(entries[position + 1][0]):
+                break
+        else:
+            return False  # The reflog does not reach back to the conflict.
+        if re.match(r"(merge|pull|rebase)\b|commit \(merge\)", action):
+            return True
+        if position:
+            return False
+        moved = self.git("diff", "--name-only", "--no-renames", "-z", journal["original"], "HEAD", "--")
+        dirty = self.git("diff", "--name-only", "--no-renames", "-z", "HEAD", "--")
+        untracked = self.git("ls-files", "--others", "--exclude-standard", "-z")
+        pending = set(dirty.split(b"\0")) | set(untracked.split(b"\0"))
+        return not (set(moved.split(b"\0")) & pending - {b""})
 
     def prepare_candidate(self, path, journal):
         """Compute the candidate merge of a transaction that has none yet.
@@ -482,8 +531,8 @@ class Reconciler:
         both pinned heads stay exactly where they are, and the same sweep then
         re-derives from the vault as it actually is — `git add -A` records
         whatever was already published, the incoming commit is fetched again,
-        and the merge covers the remainder. Two reasons, each provable from the
-        journal:
+        and the merge covers the remainder. Three reasons, each provable from the
+        journal and HEAD:
 
         `nothing was published` — a transaction that never reached its first
         publication. `preparing` is that state by construction: it reaches
@@ -497,6 +546,12 @@ class Reconciler:
         sweeps, and `recovery-continue` refused it too: there was no way out
         of that state at all, which is the failure this whole change exists to
         remove rather than relocate.
+
+        `conflict resolved in the vault` — HEAD already contains the incoming
+        commit and the notes on disk followed it (`resolved_in_vault`), so
+        there is nothing left to merge or to decide. Somebody
+        resolved it with ordinary Git, and the journal alone did not know: a
+        desktop vault stayed blocked that way until the state was cleared by hand.
 
         Only a retained version holding an unacknowledged editor save keeps a
         transaction out of here, and that is the caller's check.

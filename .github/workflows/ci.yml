@@ -202,6 +202,8 @@ jobs:
           labels: |
             org.opencontainers.image.source=https://github.com/ValentinViennot/obsidian-mcp
             org.opencontainers.image.revision=${{ github.sha }}
+          # A cached `apt-get upgrade` never installs a newer security fix.
+          no-cache-filters: runtime
           cache-from: type=gha,scope=runtime-candidate
           cache-to: type=gha,mode=max,scope=runtime-candidate
       - name: Scan that candidate

@@ -70,7 +70,12 @@ vault had left published its whole stale diff over newer committed bytes and
 only then refused: the destructive write this engine exists to prevent.
 
 A merge conflict and a recovered local edit remain explicit, quiesced
-operations.
+operations. A conflict has one other way out: resolving it in the vault with
+ordinary Git. Once HEAD contains the incoming commit (a merge, a rebase or a
+reset), the next sweep marks the transaction `abandoned` with the reason
+`conflict resolved in the vault` and syncs normally. The local commit need not be
+an ancestor of HEAD, because a rebase rewrites it; it stays pinned as
+`refs/obsidian-recovery/<id>/local`.
 
 This exists because the opposite was worse, three times over. One 896-file
 import whose publication was killed by `TimeoutStartSec` stopped every later

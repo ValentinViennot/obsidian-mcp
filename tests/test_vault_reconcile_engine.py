@@ -778,6 +778,56 @@ def test_conflict_candidate_resolution_never_rebases_live_vault(clones):
 
 
 
+@pytest.mark.parametrize("how", ["rebase", "merge"])
+def test_a_conflict_resolved_in_the_vault_itself_stops_gating(clones, how):
+    """An ordinary `git pull` answered the conflict; only the journal did not know."""
+    bare, live, peer = clones
+    incoming(peer)
+    (live / "Note.md").write_text("local conflict\n")
+    engine = Reconciler(live, desktop=True)
+    with pytest.raises(ReconcileError, match="conflict retained"):
+        engine.run()
+    stale = engine.status()["transactions"][0]["id"]
+    local = git(live, "rev-parse", "HEAD")
+    with pytest.raises(subprocess.CalledProcessError):
+        git(live, how, "origin/main" if how == "rebase" else git(peer, "rev-parse", "HEAD"))
+    # Half-way through, the conflict is still the human's.
+    with pytest.raises(ReconcileError, match="interrupted git operation"):
+        Reconciler(live, desktop=True).run()
+    (live / "Note.md").write_text("both versions reviewed\n")
+    git(live, "add", "Note.md")
+    git(live, "-c", "core.editor=true", how, "--continue")
+    (live / "Later.md").write_text("written after the resolution\n")
+
+    engine = Reconciler(live, desktop=True)
+    result = engine.run()
+
+    assert result["healed"] == [{"transaction": stale, "action": "abandoned",
+                                 "reason": "conflict resolved in the vault"}]
+    assert not engine.status()["review_required"]
+    assert (live / "Note.md").read_text() == "both versions reviewed\n"
+    assert git(bare, "show", "main:Note.md") == "both versions reviewed"
+    assert git(bare, "show", "main:Later.md") == "written after the resolution"
+    # The pre-resolution commit survives even when a rebase rewrote it.
+    assert git(live, "rev-parse", f"refs/obsidian-recovery/{stale}/local") == local
+
+
+def test_an_unresolved_conflict_keeps_gating_after_later_local_commits(clones):
+    _, live, peer = clones
+    incoming(peer)
+    (live / "Note.md").write_text("local conflict\n")
+    with pytest.raises(ReconcileError, match="conflict retained"):
+        Reconciler(live, desktop=True).run()
+    (live / "Later.md").write_text("unrelated\n")
+    git(live, "add", "-A")
+    git(live, "commit", "-qm", "later local work")
+    engine = Reconciler(live, desktop=True)
+    with pytest.raises(ReconcileError, match="recovery review required"):
+        engine.run()
+    assert engine.status()["transactions"][0]["state"] == "merge_conflict"
+    assert (live / "Note.md").read_text() == "local conflict\n"
+
+
 def test_large_attachment_streams_without_new_limit(clones):
     _, live, peer = clones
     payload = b"synthetic attachment bytes" * 700000

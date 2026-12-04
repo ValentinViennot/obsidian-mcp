@@ -425,8 +425,17 @@ class Reconciler:
         changed, and the refusals inside `publish_and_finalize` are unchanged.
         Anything ambiguous, unmerged, conflicted or holding a recovered editor
         save is left exactly where it is, for the human path.
+
+        A conflict stops waiting once the human has answered it in the vault
+        itself. HEAD could not contain `incoming` when the conflict was
+        recorded, and no sweep merges while one is pending, so a HEAD that
+        contains it now was put there by somebody's own merge, rebase or reset.
         """
         for transaction in state["transactions"]:
+            if transaction["state"] == "merge_conflict":
+                if not self.git("rev-list", "-n", "1", transaction["incoming_commit"], "--not", "HEAD"):
+                    self.abandon(self.transaction(transaction["id"])[1], "conflict resolved in the vault")
+                continue
             if transaction["state"] not in ("preparing", "publishing", "finalizing"):
                 continue
             if any(version["position"] == "ambiguous" or
@@ -482,8 +491,8 @@ class Reconciler:
         both pinned heads stay exactly where they are, and the same sweep then
         re-derives from the vault as it actually is — `git add -A` records
         whatever was already published, the incoming commit is fetched again,
-        and the merge covers the remainder. Two reasons, each provable from the
-        journal:
+        and the merge covers the remainder. Three reasons, each provable from the
+        journal and HEAD:
 
         `nothing was published` — a transaction that never reached its first
         publication. `preparing` is that state by construction: it reaches
@@ -497,6 +506,11 @@ class Reconciler:
         sweeps, and `recovery-continue` refused it too: there was no way out
         of that state at all, which is the failure this whole change exists to
         remove rather than relocate.
+
+        `conflict resolved in the vault` — HEAD already contains the incoming
+        commit, so there is nothing left to merge or to decide. Somebody
+        resolved it with ordinary Git, and the journal alone did not know: a
+        desktop vault stayed blocked that way until the state was cleared by hand.
 
         Only a retained version holding an unacknowledged editor save keeps a
         transaction out of here, and that is the caller's check.

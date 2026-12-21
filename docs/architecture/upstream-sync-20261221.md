@@ -54,6 +54,10 @@ version in upstream-owned files, the fork's hooks re-applied on top.
 * **`ci.yml`.** The fork's single partitioned workflow was kept. Upstream's
   SHA-pinning of third-party actions (#457) targets a different job layout and
   was not carried; that is a deliberate gap, not an oversight.
+* **Secret history scan.** The scan flags one upstream fixture, the RFC 6455
+  sample WebSocket nonce (base64 of "the sample nonce") in
+  `tests/test_issue_456_no_caller_text.py`. It was reviewed and baselined by its
+  exact fingerprint in `.gitleaksignore`; no rule or path exemption was added.
 * **Docs.** CLAUDE.md, README.md, DEPLOYMENT.md and the architecture notes
   combine both sides; counts say 36 tools and fork epoch 8. The pgvector
   advisory keeps the fork's image tag `pgvector/pgvector:pg16-bookworm`.
@@ -99,7 +103,29 @@ the medium-risk set in the procedure document is unchanged.
 
 ## Qualification
 
-See `docs/qa/upstream-sync-20261221/README.md` for the consent-page captures,
-and the pull request for the exact command results. Production data and backup
-artifacts never enter this tree; no deployment or live vault mutation is
-performed here.
+Observed on 21 December 2026, in the repository's Linux test image (Python
+3.12, unprivileged user) against a disposable `pgvector/pgvector:pg16`:
+
+* Offline suite, `scripts/test-in-docker.sh`: 11,710 passed, 1,789 skipped, one
+  failure that is environmental: `test_search_eval.py::test_fixture_pipeline_matches_expected_report`
+  needs a readable `.git`, which a bind-mounted linked worktree does not have in
+  the container. The module passes (75 of 75) from a plain checkout.
+* Schema suite (`tests/integration/test_schema_check.py`): 450 of 450. Three
+  cases timed out on a connect while three other suites loaded the same
+  database host and passed on their own rerun.
+* PostgreSQL partition (`tests/integration` and `tests/test_fts_integration.py`):
+  1,280 passed; the failures and errors were the missing `psql` and `make` in
+  the image and one connect timeout under load. Those modules, plus the backup
+  and search-eval recipe tests, passed in a rerun with both tools installed
+  (64 of 64). Eighteen skips need Docker Compose or an external vault or RSS run.
+* Gates run by hand: OpenSpec `validate --specs --strict` (46 of 46),
+  `pip-audit -r requirements.txt` (no known vulnerabilities), Compose `config`
+  for the base file and both overrides, the secret history scan (clean after
+  the baseline entry above). The vault-leak checker skipped for lack of the
+  owner's private denylist.
+* The consent page was exercised in the real application; see
+  `docs/qa/upstream-sync-20261221/README.md`.
+
+Protected CI on the pull request is the complete gate. Docker image build,
+Trivy and the image smoke run there, not here. No production data, backup or
+deployment is involved.

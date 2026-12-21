@@ -277,6 +277,17 @@
   boundary, not reusing `--border` because it looks right in dark** — the
   full matrix is enumerated per control in the change's `checks/contrast.py`.
 
+- **Text tokens are named for the surface they sit on, not for the accent.**
+  `--consent-primary-text` is text on the Approve button's solid
+  `--consent-primary-dim` fill, so it is white in light. The selected
+  `/authorize` radio card is a faint `--consent-option-active` tint over the
+  white `.card`, and its title has its own token,
+  `--consent-option-active-text` (dark `#e0d9f8`, unchanged; light `#573ab0`,
+  the light `--consent-primary-dim`, 6.74:1 on the composited tint). Reusing
+  the button token there rendered the selected title white on lavender at
+  1.18:1 (#445); `tests/test_consent_selected_title_contrast.py` pins ≥ 4.5:1
+  for every theme block.
+
 - **`<meta name="theme-color">` keeps a static default *and* a
   `data-theme-color-token` attribute.** The bootstrap overwrites the content
   on every load, but the static value is what a JS-off visitor gets, so it
@@ -920,6 +931,27 @@ action is how an administrator says it was on purpose.
   it read yesterday, and a tenant whose embedding is repeatedly stopped at its
   per-pass budget, which is deliberately *not* written into the pass record's
   `error` because it is a decision rather than a fault.
+
+## The excluded sync-conflict count (#392)
+
+While `INDEX_EXCLUDE_CONFLICT_FILES` is on, the dashboard shows
+`N sync-conflict cop{y|ies} not indexed (INDEX_EXCLUDE_CONFLICT_FILES)` beside
+"Indexer last ran", read from `indexer.excluded_conflict_copies` (process
+memory, the last committed pass's count).
+
+- **Its scope is the viewer's own vault, not `_scope_user_id`.** That helper
+  returns `None` for an administrator, meaning "no filter" on the aggregate
+  queries, but `None` is also the single-user *scope key*, so an
+  administrator would have read nothing for their own vault (spec review r1).
+  The route uses `user.id` in multi-user mode, administrators included, and
+  `None` only in single-user mode.
+- **Template-only.** One Jinja conditional appended after the existing
+  `</span>` on the same line, using the existing `u-opacity-0_75` class. No
+  script, no `style=`, no handler, no new class. The test is `is integer`, so
+  a context without the key (or `None`: setting off, nothing counted yet)
+  renders byte-identically to the page before the change. Like every panel
+  template change, it needs the owner's devtools walk with zero CSP
+  violations.
 
 
 ## The last-admin guard

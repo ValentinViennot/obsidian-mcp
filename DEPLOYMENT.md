@@ -93,7 +93,12 @@ vault-sync, embedding and transport sections below still apply there.
 - **PostgreSQL 16 with pgvector 0.8.0 or newer.** Older pgvector
   silently loses recall on filtered semantic search, so the server exits
   rather than run on it. `pgvector/pgvector:pg16-bookworm` (what the
-  bundled compose file uses) is fine.
+  bundled compose file uses) is fine. Below 0.8.4 the server still starts but logs
+  one WARNING, because pgvector 0.8.3 and 0.8.4 fixed HNSW index
+  corruption and errors during vacuum, and this server's vector index is
+  HNSW; the remedy is a current image, `ALTER EXTENSION vector UPDATE;` in
+  the app's database, then one `REINDEX INDEX CONCURRENTLY
+  ix_note_embeddings_embedding_halfvec_hnsw;`.
 - A domain or subdomain (e.g. `obsidian.example.com`) with an A record
   pointed at the VPS's public IP. DNS propagation takes a few minutes.
 - Ports 80 and 443 open on the VPS firewall, plus 22 for SSH.
@@ -484,6 +489,39 @@ If the database requires a client certificate, set
 read-only). They apply to the strict modes only (`require`, `verify-ca`,
 `verify-full`), and must be set together or not at all; either one
 alone, or both with `disable`/`prefer`, refuses to start.
+
+**A TEI server with `--api-key`.** Set `TEI_API_KEY` in the secret part of
+your configuration (the deploy directory's `.env`, or the Kubernetes
+Secret, never a ConfigMap). It is sent as `Authorization: Bearer <key>` on
+`POST /embed`, `GET /info` and the panel's `GET /health` to `TEI_URL`, and
+nowhere else: not to the reranker, not to Ollama or OpenAI, and never to a
+redirect target (embedding clients do not follow redirects). Leave it empty
+for a TEI without authentication; no header is sent then. In TEI's own
+router (v1.8.3, `router/src/http/server.rs`) the key guards `/info`, `/embed`
+and the other inference routes, which answer 401 to a missing or different
+`Authorization` value, while `/health` stays public. So the panel's
+reachability indicator can read "reachable" even when the key is wrong; the
+header on `/health` is there for a gateway that protects every path. What
+to expect:
+
+- A missing or wrong key does not stop the server. The startup check logs
+  one CRITICAL line, `GET /info answered HTTP 401; TEI_API_KEY is not set`
+  or `…; the server rejected TEI_API_KEY`, and embedding stays withheld
+  (re-checked every 30 s) while keyword search, reads and writes work.
+- A key rejected later (rotated on the TEI side) fails each note with
+  `TEI /embed answered HTTP 401; the server rejected TEI_API_KEY`. The
+  provider logs one ERROR line per run of such failures, beside the
+  indexer's per-note warnings and pass summary.
+- Rotating the key needs an app restart. It is in no fingerprint, so no
+  reset is needed.
+- With `EMBEDDING_ALLOW_PLAINTEXT` and an `http://` TEI on another host,
+  the key crosses that hop in clear. The server starts and logs one WARNING:
+  `TEI_API_KEY is sent in clear over http to a non-loopback host …`. Use an
+  `https` `TEI_URL` to protect it.
+- The value is never logged, shown on the panel or in `/health`, or written
+  to a pass record. Surrounding whitespace is stripped (a Secret file's
+  trailing newline is fine). Anything but visible ASCII refuses startup with
+  a message naming the setting.
 
 ### Panel Content-Security-Policy
 
@@ -1087,39 +1125,84 @@ returned, by the same API key or OAuth grant. The design and every rule are
 in [search](docs/architecture/search.md#search-evaluation-harness-356).
 `make search-eval` with no arguments runs on a committed synthetic fixture
 and needs nothing; the real run is this path, from a checkout with
-`requirements-dev.txt` installed:
+`requirements-dev.txt` installed. Only step 1 touches production, and only
+to read it: the dump is taken without a `backups_log` row, and the export,
+the snapshot and the replay all run against the restored copy, so the usage
+rows and the indexed notes come from the same moment (#408).
 
-1. **Export.** `make search-eval-export [DAYS=90] USER_ID=<your user id>`.
-   It runs one read-only transaction holding one `SELECT` through the same
-   channel as `make db-backup` (`DB_BACKEND=docker` or `cnpg`, set in
-   `Makefile.local`), and writes the `keyword_search`, `semantic_search`,
-   `hybrid_search` and `read_note` rows of the last `DAYS` days (1 to 365) to
-   `.search-eval/usage-export.jsonl` (`SEARCH_EVAL_DIR` to move it): a `0700`
-   directory, a `0600` file, git-ignored. **It is tenant data**: query text,
-   the paths agents read, owner ids. Never commit it, upload it or paste it
-   into an issue. On a multi-user deployment `USER_ID=` is required for a
-   report you will attach to a PR; an unfiltered export covers every user
-   and is for your private use only. `SEARCH_EVAL_DB_NAME` (default
-   `obsidian_mcp`, the name `make db-backup` dumps) names the database to
-   export from.
-2. **Back up with the derived tables.** `BACKUP_FULL=1 make db-backup`. The
-   fork defaults to a full dump; do not opt into `BACKUP_FULL=0`, because
-   replay needs the note and embedding rows.
-3. **Restore it into a scratch database**, never over the live one. For
-   example, on a throwaway pgvector container bound to loopback:
+1. **Dump production, full and unrecorded.** Not `make db-backup`: it
+   records the dump in `backups_log` (a write to production, and a row the
+   Health page then reports as your newest backup), puts the file among the
+   production backups, where retention counts it, and by default stores
+   `notes_metadata` and `note_embeddings` as schema only, while replay needs
+   their rows. Call `pg_dump` through the same channel instead, into the
+   git-ignored, owner-only `.search-eval/` directory, using the
+   `DB_BACKEND` / `DB_CONTAINER` (docker) or `CNPG_NAMESPACE` /
+   `CNPG_CLUSTER` (cnpg) values your `Makefile.local` sets:
+
+   ```sh
+   umask 077; mkdir -p .search-eval && chmod 700 .search-eval
+   ( set -o pipefail
+     DB_BACKEND=<docker|cnpg> DB_CONTAINER=<postgres container> \
+     CNPG_NAMESPACE=<namespace> CNPG_CLUSTER=<cluster> \
+       bash docker/db-exec.sh pg_dump -U postgres --no-owner --no-privileges obsidian_mcp \
+       | gzip > .search-eval/eval-dump.sql.gz ) || echo "DUMP FAILED"
+   gzip -t .search-eval/eval-dump.sql.gz
+   gunzip -c .search-eval/eval-dump.sql.gz | tail -n 5 | grep -q 'PostgreSQL database dump complete' \
+       || echo "DUMP INCOMPLETE"
+   ```
+
+   Then, at once, record the source's row counts for step 2's check:
+
+   ```sh
+   DB_BACKEND=<docker|cnpg> DB_CONTAINER=<postgres container> \
+   CNPG_NAMESPACE=<namespace> CNPG_CLUSTER=<cluster> \
+     bash docker/db-exec.sh psql -U postgres -d obsidian_mcp -X -A -t -c \
+     "SELECT (SELECT count(*) FROM notes_metadata), (SELECT count(*) FROM note_embeddings), (SELECT count(*) FROM usage_logs)"
+   ```
+
+   The dump holds every tenant's note text and every credential hash:
+   delete it with the scratch container when you are done.
+2. **Restore it into a scratch database**, never over the live one, and
+   verify it. For example, on a throwaway pgvector container bound to
+   loopback (its PostgreSQL major version at least the source's, or the
+   dump's `SET` lines can fail):
 
    ```sh
    docker run --rm -d --name omcp-eval -e POSTGRES_PASSWORD=<scratch password> \
-       -p 127.0.0.1:55499:5432 pgvector/pgvector:pg16
-   docker exec omcp-eval createuser -U postgres obsidian_mcp
+       -p 127.0.0.1:<scratch port>:5432 pgvector/pgvector:pg16
    docker exec omcp-eval createdb -U postgres eval_copy
-   gunzip -c <the backup>.sql.gz | docker exec -i omcp-eval psql -q -U postgres -d eval_copy
+   gunzip -c .search-eval/eval-dump.sql.gz \
+       | docker exec -i omcp-eval psql -q -X -U postgres -d eval_copy -v ON_ERROR_STOP=1 --single-transaction
+   docker exec omcp-eval psql -U postgres -d eval_copy -X -A -t -c \
+       "SELECT (SELECT count(*) FROM notes_metadata), (SELECT count(*) FROM note_embeddings), (SELECT count(*) FROM usage_logs)"
    ```
 
-   `SEARCH_EVAL_DATABASE_URL` is then
-   `postgresql+asyncpg://postgres:<scratch password>@127.0.0.1:55499/eval_copy`.
+   `ON_ERROR_STOP` with `--single-transaction` makes the first error abort
+   the restore with nothing committed, instead of scrolling past. The copy's
+   `notes_metadata` and `note_embeddings` counts must equal the source's
+   from step 1 (a difference means the indexer wrote between the dump and
+   the count: count again; a zero means the dump carried no rows for that
+   table), and its `usage_logs` count may be lower only by the rows logged
+   after the dump. `SEARCH_EVAL_DATABASE_URL` is then
+   `postgresql+asyncpg://postgres:<scratch password>@127.0.0.1:<scratch port>/eval_copy`.
    It is the only replay target the harness documents; it never reads
    `DATABASE_URL`.
+3. **Export the usage rows from the copy.**
+   `make search-eval-export DB_BACKEND=docker DB_CONTAINER=omcp-eval SEARCH_EVAL_DB_NAME=eval_copy [DAYS=90] USER_ID=<your user id>`.
+   The three variables point the export at the scratch container instead of
+   production (command-line values override `Makefile.local`); without them
+   it reads production, whose usage rows are newer than the dump. It runs
+   one read-only transaction holding one `SELECT` through
+   `docker/db-exec.sh`, and writes the `keyword_search`, `semantic_search`,
+   `hybrid_search` and `read_note` rows of the last `DAYS` days (1 to 365)
+   to `.search-eval/usage-export.jsonl` (`SEARCH_EVAL_DIR` to move it): a
+   `0700` directory, a `0600` file, git-ignored. **It is tenant data**:
+   query text, the paths agents read, owner ids. Never commit it, upload it
+   or paste it into an issue. On a multi-user deployment `USER_ID=` is
+   required for a report you will attach to a PR; an unfiltered export
+   covers every user and is for your private use only. `SEARCH_EVAL_DB_NAME`
+   (default `obsidian_mcp`) names the database to export from.
 4. **Snapshot, before any candidate.**
    `make search-eval-snapshot SEARCH_EVAL_DATA=.search-eval SEARCH_EVAL_DATABASE_URL=<scratch copy>`
    records which indexed notes each arm can reach. Taken after a candidate
@@ -1129,14 +1212,68 @@ and needs nothing; the real run is this path, from a checkout with
 5. **Apply the candidate to the copy**, if it changes indexed data (a
    migration, a re-chunk, a re-embed).
 6. **Score.**
-   `make search-eval SEARCH_EVAL_DATA=.search-eval SEARCH_EVAL_DATABASE_URL=<scratch copy> ARMS="keyword semantic <candidate>" BASELINE=keyword`.
+   `make search-eval SEARCH_EVAL_DATA=.search-eval SEARCH_EVAL_DATABASE_URL=<scratch copy> USER_ID=<your user id> ARMS="keyword semantic <candidate>" BASELINE=keyword`.
    It mines the export (plus `.search-eval/manual.jsonl`, operator-written
    judgments, when present), replays every arm against the copy and prints
-   a table; `report.json` lands next to the export. The built-in arms call
-   the server's own search services, so run it in an environment that
-   carries the server's search settings (`FTS_CONFIGS`, the embedding
-   provider settings, and a `SECRET_KEY`, which the settings module needs
-   to import). `MIN_QUERIES` (50) and `SEED` (0) are overridable.
+   a table; `report.json` lands next to the export. Pass the same
+   `USER_ID=` as the export: `mine` then re-applies the filter
+   (`--user-id`), so rows of another owner left in the data directory can
+   never enter the report. `MIN_QUERIES` (50) and `SEED` (0) are
+   overridable.
+
+   **The environment.** The built-in arms call the server's own search
+   services, which import the server's settings module, and that module
+   validates on import and also reads a `.env` in the checkout. Set, in the
+   shell that runs steps 4 and 6 (placeholders only; take each
+   "production's value" from the deployment's configuration):
+
+   ```sh
+   # The only database the harness connects to: the restored copy.
+   export SEARCH_EVAL_DATABASE_URL='postgresql+asyncpg://postgres:<scratch password>@127.0.0.1:<scratch port>/eval_copy'
+   # The settings module refuses a placeholder SECRET_KEY. Any fresh value;
+   # never production's.
+   export SECRET_KEY='<random hex>'
+   # Never read by the harness; set to the copy so nothing in the process
+   # names production.
+   export DATABASE_URL="$SEARCH_EVAL_DATABASE_URL"
+   # The scratch container speaks no TLS; a strict production mode would
+   # refuse the URL above at import.
+   export DATABASE_SSL_MODE=disable
+   # Production's value: the settings module validates the login and OIDC
+   # settings against it.
+   export MULTI_USER_MODE=<production's value>
+   # Production's search settings, or the arms measure another configuration:
+   # FTS_CONFIGS, CHUNK_SIZE, HYBRID_RRF_K, EMBEDDING_PROVIDER, EMBEDDING_MODEL,
+   # EMBEDDING_DIMENSIONS and the provider's own settings.
+   export FTS_CONFIGS='<production value>' EMBEDDING_MODEL='<production value>'
+   # The embedding provider, reached from this host, for example over a
+   # port-forward to loopback (a loopback URL needs no EMBEDDING_ALLOW_PLAINTEXT).
+   export OLLAMA_URL='http://127.0.0.1:<forwarded port>'
+   # Production's instruction, byte for byte: it enters the query embedding
+   # and the arm's retrieval fingerprint. A newline in it must be a real line
+   # feed, not the two characters backslash and n, so use $'...' quoting.
+   export EMBEDDING_QUERY_INSTRUCTION=$'<first line>\n<second line>'
+   # Unset, even when production sets it, unless you are scoring the rerank
+   # arms: production's value names a reranker this host normally cannot
+   # reach, and the rerank arms are the only ones that use it.
+   unset RERANK_URL
+   ```
+
+   **Evidence that is not scored.** The table's second and third lines
+   count what the run could not use; both are expected to be non-zero on
+   real data, and together they say how much of the log the report stands
+   on. `drift: <P> judged path(s) and <Q> query(ies) absent from the
+   snapshot` counts judgments whose note is not in the copy's index
+   (renamed, deleted or never indexed since the read) and the queries left
+   with no judged path; those queries are dropped, not scored as misses.
+   `not scored: <U> usage row(s) unresolved_principal` counts rows whose
+   API key or OAuth grant no longer resolves (a deleted key, a token row
+   already cleaned up): they are never paired with anything, because
+   pairing by a weaker identity could credit one agent's read to another
+   agent's search. The same line counts reads no search explains
+   (`unattributed`) and searches no read followed. All of them are in
+   `report.json` (`counts` and `mine`). A large share of either means the
+   report rests on a small part of the log: say so next to it.
    `ARM_OPTS="key=value …"` passes one `--arm-opt` per pair to the replay;
    every arm of the run sees the same options. The fusion arms of
    `hybrid_search` (#354) use it: `ARMS="keyword semantic
@@ -1144,7 +1281,9 @@ and needs nothing; the real run is this path, from a checkout with
    scripts.search_eval_arms.hybrid:make_arm_alt" ARM_OPTS="hybrid_k=60
    hybrid_alt_k=20"` scores two values of `HYBRID_RRF_K` in one report
    (`make_arm` defaults `hybrid_k` to the setting; `make_arm_alt` refuses to
-   run without `hybrid_alt_k`). A hybrid arm fails the run if the embedding
+   run without `hybrid_alt_k`). Each arm is labelled by its full spec, in
+   `report.json` and in the table, whose arm column widens to the longest
+   label, so the two are told apart by their factory name. A hybrid arm fails the run if the embedding
    provider is down during replay, because a keyword-only answer is not
    evidence for the fusion.
    The rerank arms (#367) are separate factories, so the incumbent
@@ -1192,8 +1331,8 @@ prefix, the embedding model) needs the incumbent code on the pre-change copy
 for the baseline and the new code on the *same* copy after a re-embed. The
 harness's `runfile:` arms carry the baseline across:
 
-1. Steps 1–4 above: export, `BACKUP_FULL=1` backup, restore into a scratch
-   copy, snapshot.
+1. Steps 1–4 above: full unrecorded dump, restore into a scratch copy and
+   verify it, export from the copy, snapshot.
 2. **Baseline generation**, from a checkout of the incumbent release:
    `make search-eval … ARMS="keyword semantic"`. Keep that generation's
    staged `semantic` arm file (`.search-eval/runs/<generation>/semantic.json`).
@@ -1263,8 +1402,9 @@ included) needs its own number.
    Every page's usage row records `confidence`, `top_similarity` and, on
    `hybrid_search`, `keyword_all`, whatever the threshold.
 2. **Tabulate a single-user export.**
-   `make search-eval-export USER_ID=<your user id>` (step 1 of "Measuring
-   search quality" above), then
+   `make search-eval-export USER_ID=<your user id>` (the export of
+   "Measuring search quality" above; this tabulation replays nothing, so it
+   may read production directly), then
    `python -m scripts.search_eval mine --export .search-eval/usage-export.jsonl --out .search-eval`
    (it writes `confidence-rows.jsonl` beside the judgments) and
    `python -m scripts.search_eval confidence --data .search-eval --threshold 0.50`.
@@ -1451,6 +1591,102 @@ authentication header.
 argument is new and optional. Rolling back is a redeploy of the previous
 image; a client still sending `rerank` is then refused by the
 unknown-argument rule.
+
+### Leaving sync-conflict copies out of the index (optional, #392)
+
+When two devices edit the same note, sync tools keep both versions: one
+at the note's path and a copy beside it under a marked name. The index
+treats each copy as a note, so it shows up as a near-duplicate in every
+search, `list_notes`, `find_related`, the task listings and the link graph.
+`INDEX_EXCLUDE_CONFLICT_FILES=true` leaves those copies out of the index.
+It is **off by default**: a conflict copy can hold the only good version of
+an edit, because the sync tool picks the winner by time or device, not by
+content.
+
+**What counts as a copy.** A Markdown file whose **name** (never a folder
+name) matches one of these patterns exactly. Matching is case-sensitive and
+needs the full timestamp:
+
+| Tool | Name shape |
+| --- | --- |
+| Syncthing | `Note.sync-conflict-20260529-194539-ABC2DEF.md` (device id may be empty) |
+| Nextcloud desktop | `Note (conflicted copy 2026-05-29 194539).md`, optionally with a user name before the date |
+| Nextcloud / ownCloud (legacy) | `Note_conflict-20260529-194539.md` |
+| Dropbox | `Note (Alice's conflicted copy 2026-05-29).md`, optionally with ` (1)` before the closing parenthesis |
+| Obsidian Sync ("Create conflict file") | `Note (Conflicted copy MyLaptop 202605291945).md` |
+| Unidentified producer, seen in practice | `Note (conflict 2026-05-29-19-45-39).md` |
+
+**A note whose own title exactly matches one of these shapes is excluded
+too.** The server cannot tell it from a sync tool's copy. Check your naming
+before turning the setting on, and rename such a note if you want it
+indexed. A sync tool's copy in any other shape (a localised client, a tool
+not listed) stays indexed, which is today's behaviour.
+
+**What it does.**
+- The files are never modified, renamed or deleted. `read_note`,
+  `edit_note`, `move_note`, `delete_note`, `list_files` and the task write
+  tools keep working on a copy by its exact path.
+- Index-backed tools stop returning it once the next index pass has run:
+  the searches, `list_notes`, `get_recent`, `get_tags`, the graph tools,
+  `list_tasks` (both scopes) and `task_agenda`. A link pointing at a copy
+  shows as dangling.
+- `create_note`, and a `move_note` onto such a name, end their result with a
+  one-line notice that the note is stored but not indexed. `write_file`,
+  `import_from_url` and transfer uploads are byte transport and say nothing.
+- A `move_note` that renames an indexed note onto such a name keeps it in
+  the index until the next pass removes it.
+- A `move_note(rewrite_links=True)` *out of* such a name cannot find the
+  links pointing at it once a pass has removed its index row. The move succeeds, and
+  its result says so in one extra line: search for the old name and fix
+  those links by hand.
+- The setting is deployment-wide. In multi-user mode it applies to every
+  user's vault; there is no per-user switch.
+
+**Turning it on.** Set it and restart. The first pass removes each copy's
+index row, with its vectors, links and task rows. `get_changes` records
+one `deleted … reason=not_indexable by human/sync` line per removed row
+("still on disk but cannot be indexed"). New copies that never had a row
+record nothing. The pass logs `Removed the index row(s) of N excluded
+sync-conflict cop(y/ies)` (naming up to 20, then `and N more`) and, on every pass that
+excludes any, `Excluded N sync-conflict cop(y/ies) from the index`. The
+dashboard shows `N sync-conflict copies not indexed` beside "Indexer last
+ran". The pass is not a failure, `/health` does not change, and nothing is
+written to the run history's error column.
+
+**Turning it off.** Set it to false and restart. The next pass indexes the
+copies as new notes and records them as `created`, or as one `reset` if the
+user's index was otherwise empty. If an agent edited a copy by path while
+it was excluded, that copy reappears in the index without a `created` line,
+because the agent's own `modified` line already describes those bytes.
+
+**Recovering a copy.** Read it with `read_note` and its exact path (or
+`list_files` to find it). Then merge the content into the original with
+`edit_note`, or `move_note` it to an ordinary name, after which the next
+pass indexes it.
+
+## Upgrading to the task-move release (#430)
+
+No migration, no new setting and no operator step. One new tool,
+`move_task`, moves a top-level task with the lines indented under it to
+another note or section, destination first.
+
+- **33 tools.** A read-only OAuth grant still lists 20: `move_task` needs
+  write permission and joins `WRITE_REQUIRED_TOOLS` (13 names), so it is
+  hidden from such a grant. API keys and `readwrite` grants list 33.
+- **The write bucket covers twelve tools.** `move_task` takes one write
+  token per call (`MCP_WRITE_RATE_LIMIT_*`), however many notes it
+  publishes.
+- **A new concurrency-readiness epoch.** `move_task` joins the `write`
+  class, so `CLASS_MAPPING_VERSION` moves from 6 to 7. The mapping version
+  is part of the readiness epoch: evidence gathered before the upgrade does
+  not count, and a window that spans it reads `INSUFFICIENT_DATA`. Collect
+  a fresh window before promoting `MCP_CONCURRENCY_MODE`. The tool ceilings
+  and their defaults are unchanged.
+- **New refusal codes:** `task_move_incomplete` (partial: the destination
+  was written, the source was not, and the response names the call that
+  completes the move), `resume_unmatched` and `block_id_conflict`.
+- **Rollback** is a plain redeploy of the previous image; a client still
+  calling `move_task` is then refused as an unknown tool.
 
 ## Upgrading across migration 040 (task rule, #434)
 
@@ -2194,7 +2430,9 @@ changes. The full guide, including a click-by-click Keycloak walkthrough, is
    MCP client's consent round trip through SSO.
 6. **Access logs:** suppress query strings on `/admin/auth/oidc/callback` in
    the reverse proxy or ingress logs and in tracing. The query carries the
-   authorization code.
+   authorization code. Dropping query strings from the proxy's access log
+   altogether is better still. The server already strips the query from every
+   target in its own Uvicorn access log.
 
 If an external login gate (forward auth, basic auth) protects the panel today,
 keep it until SSO works end to end, then remove it. Do not remove a gate by

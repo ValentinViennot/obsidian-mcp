@@ -151,6 +151,10 @@ refuses elsewhere**: unlike every other local test path it runs the host's own
 `pytest`, because these modules need a docker CLI as well as a Linux kernel
 and the test image has no docker client. On a Mac, CI's PostgreSQL partitions are the
 gate — do not report "integration passes" from a machine that cannot run it.
+`tests/integration/test_transfer_pg.py` is the exception: it is a mandatory
+security gate that errors rather than skips without a database; set
+`OMCP_ALLOW_SKIP_TRANSFER_INTEGRATION=1` to opt out of it on a local offline
+run.
 
 **`alembic check` must be clean** — "No new upgrade operations detected." Run
 it after any migration and after any deploy that ran one (`make db-check`, or
@@ -234,7 +238,7 @@ update it in the same change.** What stays here is the short list:
   [vault roots and tenancy](docs/architecture/vault-roots-and-tenancy.md).
 - **`/mcp` rate control is in-process, and `--workers 1` is part of the
   contract.** Two per-principal token buckets in `_tracked` (general 600/min
-  burst 120; write 120/min burst 30 on the eleven vault-mutating tools *and*
+  burst 120; write 120/min burst 30 on the twelve vault-mutating tools *and*
   `PUT /transfer/upload`, charged to the principal that **minted** the
   capability) plus a per-address budget on failed `/mcp` authentication. The
   principal is `("api_key", id)` or `("oauth", grant_id)` — the **grant**, so a
@@ -246,7 +250,10 @@ update it in the same change.** What stays here is the short list:
   rate-refused call spends no `quota_counters` slot. Every refusal raised
   inside `_tracked` ends with one parseable line,
   `MCP-REFUSAL {"code":…,"retry_after_seconds":…}`, carried identically into a
-  structured tool's error field; the transport 429s (failed-auth budget,
+  structured tool's error field, and **line-safe** (#442 part A: U+0085,
+  U+2028/2029, DEL/C1 and surrogates written `\uXXXX`, ordinary payloads
+  byte-identical; `read_note`'s JSON text block likewise, via
+  `LineSafeJsonTextMetadata`; prose is not escaped); the transport 429s (failed-auth budget,
   transfer redemption) are deliberately outside that contract. `rate_limited` and enforced `slot_timeout`
   rows are coalesced — a row stands for `1 + suppressed` refusals.
 - **New API keys get `DEFAULT_DAILY_REQUEST_LIMIT` (5,000); existing keys are
@@ -305,6 +312,22 @@ update it in the same change.** What stays here is the short list:
   override) — it rewrites the client address *before* the app's middleware
   runs, so a narrowed setting could not undo it. Do not re-enable it or set
   `FORWARDED_ALLOW_IPS`.
+- **No caller text in OAuth security records or uvicorn targets** (#456).
+  `client_id_submitted` / `client_name_submitted` hold only
+  `logging_setup.submitted_tag()` (`tag:<8 hex HMAC-SHA256 under a
+  SECRET_KEY-derived key>/<hex|b64url|text>/<len>`, `empty/0`); `emit` and the
+  formatter drop anything else (strict raises), and the field-allowlist AST
+  sweep checks provenance in both `emit` keywords and literal `extra=`. Keyed
+  so a log reader cannot test a password guess offline (online comparison
+  through a submitted guess is accepted, L8); a `SECRET_KEY` rotation breaks
+  tag correlation (`python -m scripts.log_tag` computes one). `route` is the
+  template of the effective route matched (`register_route_templates`, from
+  FastAPI's `iter_route_contexts`, never a hand list) or `{unrouted}`.
+  `AccessLogQueryFilter` cuts every uvicorn access and WebSocket-handshake
+  target at its first `?`; the raw path stays (no route carries a secret in a
+  path). DCR refuses a non-UTF-8 `client_name` / redirect URI before the
+  database. `username_submitted` stays verbatim (64) pending a decision. See
+  [security event logging](docs/architecture/security-event-logging.md).
 - **The panel login has a per-account failed-login budget** (10 / 15 min,
   `PANEL_LOGIN_FAILURE_*`), additive to the 5/min address limit. It is an
   exact in-process map keyed by `users.id`, consulted *before*
@@ -353,7 +376,11 @@ update it in the same change.** What stays here is the short list:
   5 s `wait_for` (a phase timeout cannot bound a trickling body). The process
   exits only on a proven mismatch; a vector is requested only after a match.
   Unreachable or unusable answers serve with embedding withheld, re-checked at
-  most every 30 s (a late mismatch never exits). See
+  most every 30 s (a late mismatch never exits). The optional secret
+  `TEI_API_KEY` (#426) goes as a per-request bearer on `/embed`, `/info` and
+  the panel `/health` only (`_tei_auth_headers`, never a client default; unset
+  sends the pre-#426 requests), is never shown, and a 401/403 is inconclusive,
+  never a mismatch, with a reason naming the setting. See
   [indexing and embeddings](docs/architecture/indexing-and-embeddings.md).
 - **Unused dynamically registered OAuth clients expire** (#194).
   `oauth_clients.last_used_at` is stamped by consent approval, code exchange
@@ -669,6 +696,21 @@ update it in the same change.** What stays here is the short list:
   header is a 400 from `TrustedHostMiddleware`, i.e. a healthy container
   marked unhealthy forever. `docker compose config` itself runs in CI's
   `compose-config` job, since the test container has no docker CLI.
+- **Sync-conflict copies can be left out of the index, opt-in** (#392,
+  no migration). `INDEX_EXCLUDE_CONFLICT_FILES` (default false,
+  deployment-wide) matches a **basename** against the six source-cited
+  patterns in `src/services/conflict_copies.py`. The match is strict: a
+  literal marker plus a full timestamp right before `.md`. An exact-match
+  title is excluded too (L1). It is a third not-indexable reason, decided
+  at the scan before any stat or read: seen (never a move source), never
+  upserted or a move destination, any row pruned with cascades, and never
+  a skip, a pass failure, a `walk incomplete`, or a `/health` change. The
+  feed records `deleted reason=not_indexable` (CHECK-fixed reasons), and
+  nothing for a row-less copy. The files stay readable and writable by
+  path. `create_note` and a successful `move_note` onto such a name append
+  one notice line, byte-identical when off. See
+  [indexing and embeddings](docs/architecture/indexing-and-embeddings.md),
+  "Excluded sync-conflict copies (#392)".
 - **Every tool publishes a `title` and all four `ToolAnnotations` hints
   explicitly** (#343). Nineteen read tools are read-only/idempotent/closed;
   the destructive set is the write-bucket set minus `create_note` and
@@ -684,12 +726,13 @@ update it in the same change.** What stays here is the short list:
   [vault tools](docs/architecture/vault-tools.md), "Tool metadata".
   **`tools/list` is scoped by the presented credential** (#358): an OAuth
   grant without `readwrite` lists 20 — the full list minus
-  `tool_permissions.WRITE_REQUIRED_TOOLS` (twelve names), the one literal that also drives
+  `tool_permissions.WRITE_REQUIRED_TOOLS` (thirteen names), the one literal that also drives
   `_tracked`'s body-boundary write gate (after quota, so spend is unchanged);
   API keys of either permission, `readwrite` grants, sandbox and in-process
-  callers list 32, byte-identical to `tests/fixtures/tools_list_full_v2.json`
-  (the oracle since #428 — regenerate only deliberately; `tools_list_full_v1.json`
-  stays the 1.0 freeze record, derived from v2 by a test). The seam is the
+  callers list 33, byte-identical to `tests/fixtures/tools_list_full_v3.json`
+  (the oracle since #430 — regenerate only deliberately; `tools_list_full_v2.json`
+  stays the 1.3 record, derived from v3 by a test, and `tools_list_full_v1.json`
+  the 1.0 freeze record, derived from v2). The seam is the
   public `list_tools()` override (survives SDK 2.x); no setting, no
   `list_changed`, instructions unfiltered.
 - **`hybrid_search` is a third search peer, not a primary** (#354). All three
@@ -798,6 +841,31 @@ update it in the same change.** What stays here is the short list:
   when one applies. 039 skips exactly 040's marked units (its own
   allow-list). See [vault tools](docs/architecture/vault-tools.md),
   "The task rule (#434)".
+- **`move_task` writes the destination first and the source only after
+  re-checking it** (#430, no migration). It moves one **top-level, unquoted**
+  task with its whole continuation block, byte for byte (only line endings
+  follow the destination); a nested or callout task, a block holding a
+  quote, fence or heading line, or a quoted destination anchor is
+  `task_malformed` (the smaller first version, Q0; re-framing is the
+  documented next step in the change's design). The destination insert is
+  published first; the source removal is one confirmed publication whose
+  synchronous callback re-reads the destination and requires the moved
+  lines at their position (`destination_still_holds`) with no `await`
+  before the source write. Every stop after the destination publication is
+  `task_move_incomplete` (partial, never `nothing_written`; sentinel
+  `destination_path` / `source_id` / `destination_id` / `reason`) whose
+  `destination:` / `source:` lines state **only what was verified** and whose
+  `complete with:` names the exact call. An identical destination copy is
+  `duplicate_task`, never proof of an earlier move; only an explicit
+  `resume=true` (exactly one byte-identical copy, else `resume_unmatched`)
+  removes the source copy — never automatic. Each note keeps its own
+  permissions (#447 edit rule; `PermissionsNotApplied` is a nothing-written
+  `io_failure` at the destination, `permissions_not_applied` at the source).
+  Two refreshes per move, never two row locks at once; one write token.
+  **L17**: an outside save of an older destination between the re-check and
+  the source rename (or after the move) can still lose the task — stated,
+  not solved. See [vault tools](docs/architecture/vault-tools.md), "Moving a
+  task (#430)".
 - **The change feed is `note_events`, written at the moment the server
   knows** (#351, migration 033). Tools write attributed events (actor label,
   exact principal, tool) after their confirmed publication; the index pass
@@ -856,7 +924,7 @@ update it in the same change.** What stays here is the short list:
 
 ## MCP tools
 
-35 tools, all registered in `src/mcp_server/server.py` and all wrapped by
+36 tools, all registered in `src/mcp_server/server.py` and all wrapped by
 `_tracked`, which resolves the caller's vault root *before* the tool body runs
 — that decorator is the whole enforcement of "this user has no vault"
 ([vault roots and tenancy](docs/architecture/vault-roots-and-tenancy.md)).
@@ -865,12 +933,12 @@ Every registration carries `title=` and `annotations=` (one of four shared
 registration without them, on a description over 4,000 characters, and on a
 destructive set that drifts from the write bucket.
 
-A read-only OAuth grant **sees 20 of the 32** (#358): `tools/list` omits the
-twelve names in `src/mcp_server/tool_permissions.py`'s `WRITE_REQUIRED_TOOLS`
-(the eleven-tool write bucket plus `request_upload`). That same literal drives the write
+A read-only OAuth grant **sees 20 of the 33** (#358): `tools/list` omits the
+thirteen names in `src/mcp_server/tool_permissions.py`'s `WRITE_REQUIRED_TOOLS`
+(the twelve-tool write bucket plus `request_upload`). That same literal drives the write
 gate `_tracked` runs at the body boundary, so the list and enforcement cannot
 drift; a hidden tool called by name is refused `permission_denied` as before.
-API keys and `readwrite` grants see all 32. See
+API keys and `readwrite` grants see all 33. See
 [vault tools](docs/architecture/vault-tools.md), "Who sees which tools (#358)".
 
 **Search and read** — `keyword_search`, `semantic_search`, `hybrid_search`
@@ -924,14 +992,17 @@ indexing.
 **Tasks** (optional; plain `- [ ]` checkboxes work, Tasks-plugin emoji
 fields optional) — `list_tasks` and `task_agenda` read `note_tasks`, never a
 file; `complete_task`, `update_task` (both `path` + task id) and `add_task`
-write one line (write bucket, `write` class, `WRITE_REQUIRED_TOOLS`).
+write one line, and `move_task` (`path` + task id + `to_path`, #430) moves
+one top-level task with its block to another note or section, destination
+first (all four: write bucket, `write` class, `WRITE_REQUIRED_TOOLS`).
 Default listings and `add_task`'s index-side duplicate check apply the
 caller's task rule (#434: `all` | `fields` | `filter`, panel Tasks card or
 `TASKS_RULE*` / `TASKS_GLOBAL_FILTER`); `scope="all"` lists every checkbox.
 `list_tasks` is registered after the first 25 (then `get_changes`, then
 `hybrid_search`), so those keep the 5a391ca fixture's order; the four #428
 tools follow `hybrid_search` in the order `task_agenda`, `complete_task`,
-`update_task`, `add_task`, so the first 28 keep theirs (the rest are in
+`update_task`, `add_task`, so the first 28 keep theirs, and `move_task`
+follows `add_task` (the rest are in
 `tools_list_schema_additions.json`; the deliberately amended filter-tool
 schemas are in `tools_list_schema_amendments.json`).
 
@@ -972,6 +1043,7 @@ reasoning in `openspec/changes/archive/`.
 The current combined contract and append-only migration map are recorded in
 [the integration note](docs/architecture/upstream-sync-20261112.md).
 Fork extraction version 6 derives task ids without changing embedding input;
-classification epoch 7 includes the four new task tools. The fork exposes
-35 tools, 23 to read-only OAuth grants, preserving named Git attribution and
+classification epoch 8 adds `move_task` to epoch 7's four task tools; the
+[21 December integration note](docs/architecture/upstream-sync-20261221.md) records it. The fork exposes
+36 tools, 23 to read-only OAuth grants, preserving named Git attribution and
 recoverable synchronization. Ollama remains selected; TEI is optional.

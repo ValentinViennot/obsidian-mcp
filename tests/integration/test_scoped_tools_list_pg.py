@@ -117,7 +117,7 @@ async def test_a_panel_upgrade_lists_28_on_the_next_request_and_notifies_nothing
 
     assert len(before) == 1 and len(after) == 1, "one result message, nothing else on the wire"
     assert len(before[0]["result"]["tools"]) == 23
-    assert len(after[0]["result"]["tools"]) == 35
+    assert len(after[0]["result"]["tools"]) == 36
     for message in before + after:
         assert message.get("method") != "notifications/tools/list_changed"
     assert notified == []

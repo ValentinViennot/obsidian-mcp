@@ -83,3 +83,4 @@
 
 - **WHEN** a no-overwrite upload's destination folder is renamed away and recreated after the upload captured its permissions and before the publish gate resolves it
 - **THEN** the upload SHALL be refused with HTTP 409, nothing SHALL be published, and the token SHALL be `pending` again
+

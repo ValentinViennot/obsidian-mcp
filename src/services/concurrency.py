@@ -35,8 +35,9 @@ from src.services.pool_budget import CLASS_CONNECTIONS, budget_terms
 
 # Bump whenever TOOL_CLASSES changes shape: it is part of the epoch, so rows
 # and counters from a different classification never mix in one window.
-# 7: upstream task tools plus retained fork Git history tools.
-CLASS_MAPPING_VERSION = 7
+# 7 (fork): upstream task tools plus retained fork Git history tools.
+# 8 (fork): move_task added to write (#430); upstream's own mapping is 7.
+CLASS_MAPPING_VERSION = 8
 
 TOOL_CLASSES = {
     # `hybrid_search` makes the same provider round trip as `semantic_search`,
@@ -48,7 +49,10 @@ TOOL_CLASSES = {
                      "import_from_url",
                      # #428: the three task write tools publish a note through
                      # the same envelope as `edit_note` (mapping version 6).
-                     "complete_task", "update_task", "add_task"), "write"),
+                     "complete_task", "update_task", "add_task",
+                     # #430: two publications, one write slot held through
+                     # both (mapping version 7).
+                     "move_task"), "write"),
     **dict.fromkeys(("keyword_search", "list_notes", "get_tags",
                      "get_neighborhood", "find_orphans", "list_files",
                      "note_history", "note_blame", "find_when_written",

@@ -29,6 +29,8 @@ OPTIONAL_OFFLINE = {
         ('root ignores directory modes',),
     ('test_issue_88_root_confirmed_before_publish', 'test_every_single_publication_tool_re_reads_exactly_once[move_note]'):
         ('move_note publishes more than once; covered below',),
+    ('test_issue_88_root_confirmed_before_publish', 'test_every_single_publication_tool_re_reads_exactly_once[move_task]'):
+        ('move_task publishes more than once; covered below',),
     ('test_issue_87_beneath_root_lookup', 'test_glibc_exports_no_openat2_wrapper'):
         ('this glibc exports an openat2 wrapper; the raw syscall is still used',),
     ('test_issue_91_indexed_root', 'test_a_contradicting_handle_downgrades_a_keep_to_a_re_derive'):

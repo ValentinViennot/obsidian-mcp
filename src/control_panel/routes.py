@@ -1251,6 +1251,15 @@ async def dashboard(
     # about the server, and every panel user sees the same one.
     last_run_at = _indexer.last_index_run_at
     last_run_ok = _indexer.last_index_run_ok
+    # #392: the viewer's OWN vault scope's excluded sync-conflict count. Not
+    # `uid`: `_scope_user_id` returns None ("no filter") for an administrator,
+    # which here would read the single-user scope and show an administrator
+    # nothing for their own vault. None hides the line (setting off, or no
+    # committed pass has counted this scope since the process started).
+    excluded_conflicts = None
+    if settings.index_exclude_conflict_files:
+        own_scope = user.id if settings.multi_user_mode else None
+        excluded_conflicts = _indexer.excluded_conflict_copies.get(own_scope)
 
     # The persisted counterpart to the heartbeat above: last recorded pass,
     # backup age, errors since process start. Survives a restart, which the
@@ -1275,6 +1284,7 @@ async def dashboard(
         "last_run_iso": last_run_at.isoformat() if last_run_at else None,
         "last_run_rel": _humanize_delta(last_run_at),
         "last_run_ok": last_run_ok,
+        "excluded_conflicts": excluded_conflicts,
         "index_interval": settings.index_interval_seconds,
         "graph": graph,
         "graph_backfill_running": link_backfill_in_progress,
@@ -2998,7 +3008,14 @@ async def settings_page(
                 provider_ok = r.status_code == 200
         elif provider == "tei":
             async with embedding_http_client(5.0) as client:
-                r = await client.get(f"{settings.tei_url.rstrip('/')}/health")
+                # The same bearer token as `/embed` and `/info` (#426): a
+                # gateway may protect every path. `None` when unset.
+                from src.services.embeddings import _tei_auth_headers
+
+                r = await client.get(
+                    f"{settings.tei_url.rstrip('/')}/health",
+                    headers=_tei_auth_headers(),
+                )
                 provider_ok = r.status_code == 200
         else:
             provider_ok = bool((settings.openai_api_key or "").strip())

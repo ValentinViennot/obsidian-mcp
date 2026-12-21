@@ -58,7 +58,7 @@ from src.services import concurrency
 from src.services import concurrency_counters
 from src.services import vault_fs
 from src.services import indexer_health
-from src.logging_setup import configure_logging
+from src.logging_setup import configure_logging, register_route_templates
 from src.transfer.routes import router as transfer_router
 
 # **After** the import block, deliberately. `src.mcp_server.server` constructs
@@ -104,6 +104,14 @@ async def _check_embedding_dim() -> None:
 
 
 MIN_PGVECTOR_VERSION = (0, 8, 0)
+
+#: Below this, the server starts but logs one WARNING (#348). pgvector 0.8.3
+#: fixed possible HNSW index corruption during vacuum, and 0.8.4 fixed the
+#: `hnsw graph not repaired` and insert errors during HNSW vacuum (pgvector
+#: CHANGELOG). The vector index is an HNSW index rewritten continuously by
+#: the indexer, so it is exposed. Advisory only: never an exit, never
+#: `/health`.
+PGVECTOR_HNSW_VACUUM_FIXED_VERSION = (0, 8, 4)
 
 
 def _parse_pgvector_version(raw: str) -> tuple[int, ...] | None:
@@ -158,6 +166,20 @@ async def _check_pgvector_version() -> None:
             ".".join(str(p) for p in MIN_PGVECTOR_VERSION),
         )
         sys.exit(1)
+    if parsed < PGVECTOR_HNSW_VACUUM_FIXED_VERSION:
+        from src.services.vector_index import INDEX_NAME
+
+        logging.getLogger(__name__).warning(
+            "pgvector %s predates the HNSW vacuum fixes of 0.8.3 (possible "
+            "index corruption) and %s; this server's vector index is HNSW and "
+            "is vacuumed continuously. Upgrade the extension binaries (the "
+            "database image), run ALTER EXTENSION vector UPDATE, then rebuild "
+            "the vector index once: REINDEX INDEX CONCURRENTLY %s. Starting "
+            "anyway.",
+            row[0],
+            ".".join(str(p) for p in PGVECTOR_HNSW_VACUUM_FIXED_VERSION),
+            INDEX_NAME,
+        )
 
 
 def _configure_body_budget() -> None:
@@ -485,6 +507,17 @@ async def _warn_oidc_lockout() -> None:
         log.critical(OIDC_LOCKOUT_MESSAGE)
 
 
+def _log_index_exclusion() -> None:
+    """#392: say once at startup, where the operator looks, that the index
+    leaves sync-conflict copies out (the files themselves are untouched).
+    Nothing is logged while `INDEX_EXCLUDE_CONFLICT_FILES` is off."""
+    if settings.index_exclude_conflict_files:
+        logging.getLogger(__name__).info(
+            "Index exclusion: sync-conflict copies are not indexed "
+            "(INDEX_EXCLUDE_CONFLICT_FILES=true)"
+        )
+
+
 def _log_retrieval_fingerprint() -> None:
     """One INFO line naming the non-stored retrieval fingerprint (heading-chunks
     D7): the embedding fingerprint's fields, the chunking version and the
@@ -613,6 +646,9 @@ async def lifespan(app: FastAPI):
     # ERROR, so it sees every module's errors without any of them opting in;
     # process-lifetime only, no schema — see `src/services/error_log.py`.
     error_log.attach()
+    # The `route` field's template table (#456). Already registered at module
+    # end; again here, idempotently, so a route added after import is covered.
+    register_route_templates(app)
     _log_panel_csp_mode()
     _log_unknown_arguments_mode()
     warn_admin_password_in_environment()
@@ -662,6 +698,7 @@ async def lifespan(app: FastAPI):
         await check_database_role()
         log_embedding_transport()
         _log_retrieval_fingerprint()
+        _log_index_exclusion()
         await _check_embedding_dim()
         await _check_pgvector_version()
         await _validate_fts_configs()
@@ -1125,3 +1162,7 @@ class RootMCPProxyMiddleware:
 
 app.add_middleware(RootMCPProxyMiddleware)
 app.add_middleware(MCPSlashRewriteMiddleware)
+
+# Every route and mount is in place: register the effective route templates
+# the `route` field of a security record is rendered as (#456). Never raises.
+register_route_templates(app)

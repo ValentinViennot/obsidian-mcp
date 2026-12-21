@@ -107,6 +107,7 @@ The events SHALL be:
 | `create_note` | `created` |
 | `edit_note`, `set_frontmatter` | `modified` |
 | `complete_task`, `update_task`, `add_task` | `modified` (recorded after the write-time task refresh, whatever its result) |
+| `move_task` | one `modified` per note it published, each recorded after that note's write-time task refresh: the destination's before the source removal is attempted, then the source's; one event for a move within one note |
 | `write_file`, `import_from_url`, `PUT /transfer/upload` on a `.md` path | `created` without an incumbent, `modified` with one |
 | `move_note` | `moved`, inside its metadata transaction, plus one `modified` per backlink source whose rewrite it published |
 | `delete_note` | `deleted` with `reason = 'removed'` |
@@ -115,7 +116,7 @@ The events SHALL be:
 
 A transfer upload SHALL be attributed to the actor and principal that minted the capability. That is the same principal the write-bucket charge at redemption already uses (`transfer.minting_principal`), so this reuses that rule rather than defining a second one.
 
-A publication the tool reports as `publication_uncertain` SHALL record no event. A dry run, a refusal and a call that changed no byte SHALL record no event.
+A publication the tool reports as `publication_uncertain` SHALL record no event. A dry run, a refusal and a call that changed no byte SHALL record no event. A `move_task` that ends in `task_move_incomplete` SHALL record the destination's event and no source event, unless the source outcome is `io_failure`, which, like `publication_uncertain`, records none for the source.
 
 #### Scenario: An edit is attributed to the calling key
 - **WHEN** an API key named `laptop` (id 12) edits `A.md`
@@ -133,6 +134,14 @@ A publication the tool reports as `publication_uncertain` SHALL record no event.
 - **WHEN** an OAuth grant completes a task in `Projects/Alpha.md`
 - **THEN** one `modified` event SHALL be recorded with `tool = 'complete_task'`, the grant as its principal and the canonical hash of the bytes written, after the write-time task refresh
 
+#### Scenario: A task move records both notes
+- **WHEN** an OAuth grant moves a task from `Inbox.md` to `Projects/Alpha.md`
+- **THEN** two `modified` events SHALL be recorded with `tool = 'move_task'` and the grant as their principal, `Projects/Alpha.md` first, each with the canonical hash of the bytes that note published
+
+#### Scenario: A partial task move records the destination only
+- **WHEN** `move_task` publishes the destination and its source removal ends in `task_move_incomplete` with `reason` `concurrent_write`
+- **THEN** exactly one `modified` event SHALL be recorded, for the destination
+
 #### Scenario: A transfer upload is attributed to the minting principal
 - **WHEN** an OAuth grant mints an upload link for `Inbox/x.md` and a person redeems it
 - **THEN** the event SHALL carry the minting grant as its principal and the minting client's label, with `tool = 'transfer_upload'`, exactly the principal the redemption's write-bucket charge used
@@ -146,7 +155,7 @@ A publication the tool reports as `publication_uncertain` SHALL record no event.
 - **THEN** no event SHALL be recorded
 
 #### Scenario: A refused or dry-run task write records nothing
-- **WHEN** `update_task` is refused with `task_changed`, or `add_task` runs with `dry_run=true`
+- **WHEN** `update_task` is refused with `task_changed`, or `add_task` or `move_task` runs with `dry_run=true`
 - **THEN** no event SHALL be recorded
 
 ### Requirement: The index pass SHALL record only the changes it commits that no tool already recorded
@@ -312,3 +321,47 @@ Each event SHALL render as exactly one line beginning `- ev:<seq> <YYYY-MM-DDTHH
 #### Scenario: Metadata
 - **WHEN** a client lists tools
 - **THEN** `get_changes` SHALL carry that title and those four hints, and a description of at most 4,000 characters
+
+### Requirement: A row removed because its path is an excluded conflict copy SHALL be recorded as `deleted` with `reason = 'not_indexable'`, and a row-less excluded path SHALL record nothing
+
+When the index pass deletes a row because its path is excluded under `INDEX_EXCLUDE_CONFLICT_FILES`, it SHALL record one `deleted` event at that path with `reason = 'not_indexable'`, `source = 'index'`, rendered `by human/sync`. It SHALL NOT use `reason = 'removed'`, which states that the file is gone. A discovered excluded path with no row SHALL record no event of any kind. No new `reason` value SHALL be introduced, and the `get_changes` description SHALL NOT change.
+
+When the setting is turned off, the first pass that upserts a previously excluded path SHALL treat it exactly as any newly discovered note, under the existing rules and with no new exception:
+
+- normally `created`, with its canonical `content_hash`;
+- `moved`, when the existing same-hash pairing applies;
+- one `reset`, instead of per-note creations, when the scope had no rows at the start of that pass (the existing baseline rule);
+- nothing, when the existing suppression applies. That happens when the latest event at the path is an MCP content event with the same hash, which an agent's `edit_note` or `create_note` on the copy while it was excluded leaves behind (limitation L9).
+
+These events SHALL be subject to the existing suppression, ordering and per-pass overflow rules unchanged.
+
+#### Scenario: Turning the setting on
+
+- **WHEN** a scope holds a row at `A (conflict 2026-05-29-19-45-39).md` and the server restarts with the setting true
+- **THEN** the first pass SHALL record exactly one event for that path, `deleted` with `reason=not_indexable` and `by human/sync`, and the following pass SHALL record none
+
+#### Scenario: A new conflict copy while the setting is on
+
+- **WHEN** the setting is true and a sync tool writes `F (conflict 2026-06-01-10-00-00).md`, which never had a row
+- **THEN** no pass SHALL record any event for that path
+
+#### Scenario: Turning the setting off
+
+- **WHEN** the server restarts with the setting false over a vault holding `A.md` (indexed) and `A (conflict 2026-05-29-19-45-39).md` with no row, and no MCP event at the copy's path
+- **THEN** the next pass SHALL record `created` for the copy's path with its content hash and `by human/sync`
+
+#### Scenario: Turning the setting off over an empty scope
+
+- **WHEN** the scope's only notes are excluded conflict copies, so it has no rows, and the server restarts with the setting false
+- **THEN** the next pass SHALL record one `reset` and no per-note `created`
+
+#### Scenario: Turning the setting off after an agent edited the copy (pinned limitation)
+
+- **WHEN** the setting is true, `edit_note` writes the excluded copy (its `modified` event, `source = 'mcp'`, is the latest at that path), and the server restarts with the setting false
+- **THEN** the next pass SHALL upsert the copy's row and SHALL record no event for that path, because the existing suppression treats the MCP event with the same hash as already saying it
+
+#### Scenario: A tool event at an excluded path
+
+- **WHEN** the setting is true and `edit_note` edits an excluded conflict copy
+- **THEN** the tool's own `modified` event SHALL be recorded as today, and no pass SHALL record any event for that path while the setting stays true
+

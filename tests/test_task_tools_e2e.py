@@ -268,6 +268,9 @@ def test_a_recurring_completion_dry_run_writes_nothing(world):
     out = run(tools.complete_task_impl("A.md", key_of(note.rstrip("\n")), dry_run=True))
     assert code_of(out) is None
     assert out.startswith("Dry run — nothing was written.")
+    # No line of a dry run asserts a write.
+    assert out.splitlines()[1] == "Would complete task in `A.md`"
+    assert "Completed task" not in out
     assert "next occurrence, line 1 (above): - [ ] Rent 🔁 every month 📅 2026-12-01" in out
     assert "+- [ ] Rent 🔁 every month 📅 2026-12-01" in out  # the diff
     assert read(world, "A.md") == note
@@ -407,6 +410,9 @@ def test_add_task_dry_run_lists_similar_and_writes_nothing(world):
     write(world, "A.md", "- [ ] a\n")
     out = run(tools.add_task_impl("A.md", "b", dry_run=True))
     assert out.startswith("Dry run — nothing was written.")
+    # No line of a dry run asserts a write: it says what would be added.
+    assert out.splitlines()[1] == "Would add task to `A.md`"
+    assert "Added task" not in out
     assert "similar open tasks: none" in out and "+- [ ] b" in out
     assert read(world, "A.md") == "- [ ] a\n"
     assert world.events == []
@@ -424,6 +430,8 @@ def test_required_mode_is_satisfied_by_the_id(world, monkeypatch):
     assert code_of(out) == "stale_precondition"
     out = run(tools.add_task_impl("A.md", "c"))
     assert code_of(out) is None, out
+    # A real write keeps its heading, byte for byte.
+    assert out.splitlines()[0] == "Added task to `A.md`"
 
 
 # ── D2: the bounded retry ────────────────────────────────────────────────────
@@ -584,8 +592,9 @@ def test_descriptions_and_instructions_are_within_their_bounds():
 
 def test_registration_order_titles_and_annotations():
     names = [t.name for t in server.mcp._tool_manager.list_tools()]
-    assert names[-7:] == ["list_tasks", "get_changes", "hybrid_search", "task_agenda",
-                          "complete_task", "update_task", "add_task"]
+    # #430 appends `move_task` after `add_task`; the seven before it keep their order.
+    assert names[-8:] == ["list_tasks", "get_changes", "hybrid_search", "task_agenda",
+                          "complete_task", "update_task", "add_task", "move_task"]
     listed = {t.name: t for t in server.mcp._tool_manager.list_tools()}
     assert listed["task_agenda"].title == "Task agenda"
     assert listed["task_agenda"].annotations == server._READ_ONLY
@@ -934,5 +943,39 @@ def test_task_writes_preserve_named_git_attribution(world, monkeypatch, syntheti
         )
         assert git(world.root, "show", "--format=", "--name-only", "HEAD").stdout.strip() == "Tasks.md"
         assert f"Tool: {kind}_task" in git(world.root, "log", "-1", "--format=%B").stdout
+    assert porcelain(world.root) == ""
+    git_vault.reset_state_for_tests()
+
+
+@pytest.mark.parametrize("dry_run", [False, True])
+def test_move_task_preserves_named_git_attribution(world, monkeypatch, synthetic_connection_author, dry_run):
+    """`move_task` (#430) publishes two notes; both land in one named commit.
+    A sixth write path that is not hooked silently produces no commit."""
+    from tests.test_git_vault import git, make_repo, porcelain
+    from src.services import git_vault
+
+    make_repo(world.root)
+    write(world, "Inbox.md", "# Inbox\n- [ ] prepare synthetic release\n")
+    write(world, "Done.md", "# Later\n")
+    git(world.root, "add", "Inbox.md", "Done.md")
+    git(world.root, "commit", "-qm", "seed tasks")
+    old_head = git(world.root, "rev-parse", "HEAD").stdout.strip()
+    monkeypatch.setattr(git_vault.settings, "git_vault_enabled", True)
+    monkeypatch.setattr(git_vault.settings, "git_commit_on_write", True)
+    git_vault.reset_state_for_tests()
+    task_id = key_of("- [ ] prepare synthetic release")
+    result = run(tools.move_task_impl("Inbox.md", task_id, "Done.md", dry_run=dry_run))
+    assert code_of(result) is None, result
+    head = git(world.root, "rev-parse", "HEAD").stdout.strip()
+    if dry_run:
+        assert head == old_head
+    else:
+        assert head != old_head
+        assert git(world.root, "log", "-1", "--format=%an <%ae>").stdout.strip() == (
+            f"{synthetic_connection_author.name} <{synthetic_connection_author.email}>"
+        )
+        assert sorted(git(world.root, "show", "--format=", "--name-only", "HEAD").stdout.split()) == [
+            "Done.md", "Inbox.md"]
+        assert "Tool: move_task" in git(world.root, "log", "-1", "--format=%B").stdout
     assert porcelain(world.root) == ""
     git_vault.reset_state_for_tests()

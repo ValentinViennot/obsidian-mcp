@@ -164,7 +164,7 @@ vanished from the page, so the operator saw a blank space that read as success.
   `readwrite` for a client not registered for it *and* clamps what it writes,
   and `_handle_refresh` re-clamps on every rotation — otherwise a scope raised
   above the registration survives forever (#67).
-- **A `read` grant lists 20 tools, not 32** (#358; 19 of 28 before #428). `tools/list` omits the twelve
+- **A `read` grant lists 20 tools, not 33** (#358; 19 of 28 before #428, 20 of 32 before #430). `tools/list` omits the thirteen
   write-required tools (`tool_permissions.WRITE_REQUIRED_TOOLS`) for an OAuth
   grant without `readwrite` — the preselected consent choice, so the common
   case. The list is decided per request from `token_has_write`, the same
@@ -1217,6 +1217,7 @@ re-reported:
 The current combined contract and append-only migration map are recorded in
 [the integration note](upstream-sync-20261112.md).
 Fork extraction version 6 derives task ids without changing embedding input;
-classification epoch 7 includes the four new task tools. The fork exposes
-35 tools, 23 to read-only OAuth grants, preserving named Git attribution and
+classification epoch 8 adds `move_task` to epoch 7's four task tools; the
+[21 December integration note](upstream-sync-20261221.md) records it. The fork exposes
+36 tools, 23 to read-only OAuth grants, preserving named Git attribution and
 recoverable synchronization. Ollama remains selected; TEI is optional.

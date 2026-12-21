@@ -45,6 +45,8 @@ SETTINGS_ENV_KEYS = (
     # The scan's stat shortcut and its backstop (#282).
     "INDEX_STAT_SHORTCUT",
     "INDEX_FULL_HASH_INTERVAL_HOURS",
+    # The opt-in sync-conflict exclusion (#392).
+    "INDEX_EXCLUDE_CONFLICT_FILES",
     # The change feed (#351).
     "CHANGE_FEED_RETENTION_DAYS",
     "CHANGE_FEED_MAX_EVENTS_PER_SCOPE",
@@ -79,6 +81,7 @@ SETTINGS_ENV_KEYS = (
     "TEI_URL",
     "TEI_EMBEDDING_MODEL",
     "TEI_EMBED_BATCH_SIZE",
+    "TEI_API_KEY",
     # Embedding transport (#185).
     "EMBEDDING_ALLOW_PLAINTEXT",
     "EMBEDDING_CA_FILE",
@@ -352,6 +355,45 @@ def published_vault_root_snapshot():
     vault_overlap.publish_synthetic_snapshot()
     yield
     vault_overlap.reset_snapshot_state()
+
+
+@pytest.fixture(scope="session", autouse=True)
+def _route_templates_registered():
+    """Register the real app's route templates once per run (#456).
+
+    The `route` field renders as the template of the route a path matched, and
+    the table is registered by `src.main` at import. A full run imports
+    `src.main` during collection anyway (31 test modules do), so without this a
+    single-file run and a full run would disagree about every `route` value.
+    """
+    import src.main  # noqa: F401 - registers at module end
+    from fastapi import FastAPI
+
+    from src import logging_setup
+    from src.auth.routes import router as auth_router
+
+    # The suite's app is built in single-user mode, which leaves out the
+    # login/logout/OIDC routes; production runs multi-user. Register the
+    # multi-user route set so a panel-auth record renders as it would there.
+    superset = FastAPI()
+    superset.router.routes.extend(src.main.app.routes)
+    if not any(
+        getattr(route, "path", None) == "/admin/auth/login"
+        for route in superset.router.routes
+    ):
+        superset.include_router(auth_router)
+    logging_setup.register_route_templates(superset)
+    yield
+
+
+@pytest.fixture(autouse=True)
+def _restore_route_templates():
+    """A test that registers its own route table gets the real one back."""
+    from src import logging_setup
+
+    table, templates = logging_setup._route_table, logging_setup._route_templates
+    yield
+    logging_setup._route_table, logging_setup._route_templates = table, templates
 
 
 @pytest.fixture

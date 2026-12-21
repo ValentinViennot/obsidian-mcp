@@ -801,6 +801,45 @@ async def test_a_moved_note_rewrite_losing_the_conflict_reports_no_hash(
     assert (vault / "New.md").read_bytes() == b"a third writer\n"
 
 
+async def test_a_conflicting_self_rewrite_sentinel_is_line_safe_and_canonical(
+    vault, monkeypatch
+):
+    """#442 part A: the same race, into a folder reached through an alias whose
+    target's name holds U+2029. The sentinel carries the *canonical*
+    destination (`to_rel`, never the `to_path` the caller typed), escaped, as
+    the last line under both splitting rules, with neither `destination_path`
+    nor `nothing_written`."""
+    import os
+
+    folder = "new\u2029folder"
+    (vault / folder).mkdir()
+    os.symlink(folder, vault / "alias")
+    canonical = f"{folder}/B.md"
+    seed(vault, "Old.md", SELF_LINKING)
+    seed(vault, "src.md", BACKLINK)
+    monkeypatch.setattr(tools, "async_session", _rewrite_session(vault))
+    real = tools.write_file_at
+
+    def wrapper(target, content, **kwargs):
+        if target.rel == canonical:
+            (vault / canonical).write_bytes(b"a third writer\n")
+        return real(target, content, **kwargs)
+
+    monkeypatch.setattr(tools, "write_file_at", wrapper)
+
+    out = await tools.move_note_impl("Old.md", "alias/B.md", rewrite_links=True)
+
+    text = str(out)
+    by_lf, by_lines = text.split("\n")[-1], text.splitlines()[-1]
+    assert by_lf == by_lines and by_lf.startswith(f"{refusals.SENTINEL} ")
+    assert "\\u2029" in by_lf and "\u2029" not in by_lf
+    payload = json.loads(by_lf[len(refusals.SENTINEL) + 1:])
+    assert payload["code"] == refusals.CONCURRENT_WRITE
+    assert payload["path"] == canonical
+    assert "destination_path" not in payload and "nothing_written" not in payload
+    assert (vault / canonical).read_bytes() == b"a third writer\n"
+
+
 async def test_a_backlink_sources_failure_does_not_change_the_reported_hash(
     vault, monkeypatch
 ):
@@ -975,6 +1014,8 @@ async def _call_without_hash(tool, path):
         return await tools.update_task_impl(path, "0123456789ab", due="today")
     if tool == "add_task":
         return await tools.add_task_impl(path, "a task")
+    if tool == "move_task":
+        return await tools.move_task_impl(path, "0123456789ab", "elsewhere.md")
     return await tools.move_note_impl(path, "elsewhere.md")
 
 
@@ -999,6 +1040,8 @@ async def _call_with_hash(tool, path, value):
         )
     if tool == "add_task":
         return await tools.add_task_impl(path, "a task", expected_hash=value)
+    if tool == "move_task":
+        return await tools.move_task_impl(path, "0123456789ab", "elsewhere.md", expected_hash=value)
     return await tools.move_note_impl(path, "elsewhere.md", expected_hash=value)
 
 
@@ -1012,6 +1055,7 @@ SLICE_B_TOOLS = [
     "complete_task",
     "update_task",
     "add_task",
+    "move_task",  # #430: both notes' ladders, at the same position
 ]
 
 

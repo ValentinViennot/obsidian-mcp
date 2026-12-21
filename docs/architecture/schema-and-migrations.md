@@ -1564,6 +1564,7 @@ rule (#434)".
 The current combined contract and append-only migration map are recorded in
 [the integration note](upstream-sync-20261112.md).
 Fork extraction version 6 derives task ids without changing embedding input;
-classification epoch 7 includes the four new task tools. The fork exposes
-35 tools, 23 to read-only OAuth grants, preserving named Git attribution and
+classification epoch 8 adds `move_task` to epoch 7's four task tools; the
+[21 December integration note](upstream-sync-20261221.md) records it. The fork exposes
+36 tools, 23 to read-only OAuth grants, preserving named Git attribution and
 recoverable synchronization. Ollama remains selected; TEI is optional.

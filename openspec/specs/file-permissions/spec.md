@@ -228,3 +228,4 @@ No write SHALL re-apply permissions or flush the staged file a second time.
 
 - **WHEN** the bytes at a write's staging name are changed after the staged flush and before the publish-point capture
 - **THEN** the write SHALL be refused with the in-call conflict, the destination's bytes, mode and ACL SHALL be unchanged, and no staging name SHALL remain
+

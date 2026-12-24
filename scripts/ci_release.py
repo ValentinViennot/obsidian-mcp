@@ -9,8 +9,8 @@ from pathlib import Path
 import re
 import subprocess
 
-REPOSITORY = 'ValentinViennot/obsidian-mcp'
-IMAGE = 'ghcr.io/valentinviennot/obsidian-mcp'
+REPOSITORY = 'unstaticlabs/obsidian-mcp'
+IMAGE = 'ghcr.io/unstaticlabs/obsidian-mcp'
 GATES = ('offline', 'schema', 'postgres', 'image', 'security', 'openspec', 'compose')
 ROOT = Path(__file__).resolve().parents[1]
 

@@ -42,7 +42,7 @@ Self-hosted MCP server exposing an Obsidian vault (~2,577 markdown files) via se
   - Transfer routes (`/transfer/*`): same router as `/mcp` (no OAuth chain);
     capability-token auth at app level
 - Registry: the production release image is
-  `ghcr.io/valentinviennot/obsidian-mcp`; local `make deploy` may use the
+  `ghcr.io/unstaticlabs/obsidian-mcp`; local `make deploy` may use the
   registry configured in `Makefile.local`.
 - **CI/CD is one workflow, `.github/workflows/ci.yml`.** `pr-gate` aggregates
   disjoint offline/schema/PostgreSQL partitions, secret and dependency scans,

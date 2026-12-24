@@ -46,7 +46,7 @@ removes only its own containers, network and temporary fixture directory.
 
 The tested Docker image is saved with its config image ID and archive checksum
 in an immutable Actions artifact. Only a successful main run in
-`ValentinViennot/obsidian-mcp` may download and publish it. The publish job loads
+`unstaticlabs/obsidian-mcp` may download and publish it. The publish job loads
 those bytes, checks the source/revision labels and image ID, pushes a
 commit/run/attempt tag, resolves its registry digest, pulls by digest and checks
 the image ID again. There is no second build and no deployment from a mutable
@@ -65,11 +65,11 @@ tag. PR jobs have no package-write or deployment-trigger credentials.
 - expected schema head, read from the actual Alembic graph (never hard-coded).
 
 The manifest is published as an OCI artifact in
-`ghcr.io/valentinviennot/obsidian-mcp`, with type
+`ghcr.io/unstaticlabs/obsidian-mcp`, with type
 `application/vnd.obsidian-mcp.release.v1+json`. Both image and manifest artifact
 receive GitHub OIDC build-provenance attestations, stored in the registry. The
 consumer verifies the immutable manifest's attestation, repository, source
-commit/ref, signer workflow `ValentinViennot/obsidian-mcp/.github/workflows/ci.yml`
+commit/ref, signer workflow `unstaticlabs/obsidian-mcp/.github/workflows/ci.yml`
 and hosted-runner identity before trusting its contents, then independently
 checks image source/revision labels. A tag or unsigned JSON is not release
 approval.

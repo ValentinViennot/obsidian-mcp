@@ -41,7 +41,9 @@ docker run -d --name "$name-db" --network "$name" --network-alias database \
   -e POSTGRES_PASSWORD=synthetic-ci-only pgvector/pgvector:pg16 >/dev/null
 ready=false
 for _ in $(seq 1 60); do
-  if docker exec "$name-db" pg_isready -U postgres -q; then ready=true; break; fi
+  # The image's temporary initialization server listens only on its Unix socket,
+  # then stops. Only the final server answers over TCP.
+  if docker exec "$name-db" pg_isready -h 127.0.0.1 -U postgres -q; then ready=true; break; fi
   sleep 1
 done
 [ "$ready" = true ]

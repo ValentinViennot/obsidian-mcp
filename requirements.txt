@@ -74,7 +74,7 @@ bcrypt==5.0.0
 # explicit version rather than resolving an extra.
 # 2.15.0 carries upstream token/key validation fixes required by the
 # dependency audit and Trivy gates; keep RS256 login coverage with this pin.
-pyjwt[crypto]==2.15.0
+pyjwt[crypto]==2.15.1
 cryptography==50.0.1
 
 # Rate limiting (Phase 8)

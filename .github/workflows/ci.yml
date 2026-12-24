@@ -16,7 +16,7 @@ concurrency:
 
 env:
   PYTHON_VERSION: '3.12'
-  IMAGE: ghcr.io/valentinviennot/obsidian-mcp
+  IMAGE: ghcr.io/unstaticlabs/obsidian-mcp
   TRIVY_IMAGE: aquasec/trivy:0.69.3@sha256:bcc376de8d77cfe086a917230e818dc9f8528e3c852f7b1aff648949b6258d1c
 
 jobs:
@@ -200,7 +200,7 @@ jobs:
           load: true
           tags: obsidian-mcp:candidate
           labels: |
-            org.opencontainers.image.source=https://github.com/ValentinViennot/obsidian-mcp
+            org.opencontainers.image.source=https://github.com/unstaticlabs/obsidian-mcp
             org.opencontainers.image.revision=${{ github.sha }}
           # A cached `apt-get upgrade` never installs a newer security fix.
           no-cache-filters: runtime
@@ -254,7 +254,7 @@ jobs:
 
   publish:
     if: >-
-      github.repository == 'ValentinViennot/obsidian-mcp' &&
+      github.repository == 'unstaticlabs/obsidian-mcp' &&
       github.ref == 'refs/heads/main' && github.event_name != 'pull_request' &&
       needs.changes.outputs.runtime == 'true'
     needs: [pr-gate, changes, offline, database, security, openspec, compose, image]

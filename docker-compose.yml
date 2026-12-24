@@ -137,7 +137,7 @@ services:
     # Two ways to get the image, and this covers both:
     #   - Build from this checkout (the default): `docker compose build`.
     #   - Pull the published one: set MCP_IMAGE in `.env` to
-    #     ghcr.io/valentinviennot/obsidian-mcp@sha256:… and run
+    #     ghcr.io/unstaticlabs/obsidian-mcp@sha256:… and run
     #     `docker compose up -d --no-build --pull always`. Pin the DIGEST, not
     #     a tag, if you want a redeploy to be reproducible and a rollback exact.
     build: .
